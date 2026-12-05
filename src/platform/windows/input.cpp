@@ -1267,20 +1267,39 @@ namespace platf {
   }
 
   /**
-   * @brief Activate a keyboard layout for the foreground application.
+   * @brief Ask the application that owns keyboard focus to switch to a keyboard layout.
+   * @details Sunshine may run as SYSTEM on a different desktop than the one receiving input, for
+   * example while UAC or the lock screen is shown, so the thread first attaches to the input desktop.
+   * Switching Sunshine's own thread layout would not affect the user's application, so failure to
+   * reach a window is reported instead of falling back to ActivateKeyboardLayout().
+   *
    * @param layout Windows keyboard layout handle to activate.
-   * @return True when the request was delivered or activated locally.
+   * @return True when the focused window accepted the layout change request.
    */
   bool activate_keyboard_layout(HKL layout) {
-    if (HWND foreground = GetForegroundWindow()) {
-      DWORD_PTR result = 0;
-      if (SendMessageTimeoutW(foreground, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(layout), SMTO_ABORTIFHUNG, 250, &result) != 0) {
-        return true;
-      }
+    syncThreadDesktop();
+
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) {
+      BOOST_LOG(debug) << "No foreground window to receive the keyboard layout"sv;
+      return false;
     }
 
-    ActivateKeyboardLayout(layout, 0);
-    return GetKeyboardLayout(0) == layout;
+    // The system delivers layout changes to the window with keyboard focus, which can be a child
+    // of the foreground window (for example an edit control or a UWP CoreWindow).
+    HWND target = foreground;
+    GUITHREADINFO thread_info {};
+    thread_info.cbSize = sizeof(thread_info);
+    if (GetGUIThreadInfo(GetWindowThreadProcessId(foreground, nullptr), &thread_info) && thread_info.hwndFocus) {
+      target = thread_info.hwndFocus;
+    }
+
+    DWORD_PTR result = 0;
+    if (SendMessageTimeoutW(target, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(layout), SMTO_ABORTIFHUNG, 250, &result) == 0) {
+      BOOST_LOG(debug) << "Foreground window did not accept the keyboard layout [0x"sv << util::hex(GetLastError()).to_string_view() << ']';
+      return false;
+    }
+    return true;
   }
 
   bool set_keyboard_layout(const keyboard_layout_t &requested) {

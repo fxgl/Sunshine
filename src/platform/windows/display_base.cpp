@@ -1118,6 +1118,10 @@ namespace platf {
   }
 
   std::optional<std::string> active_window_display_name() {
+    // Sunshine runs as SYSTEM, so attach to the desktop receiving input (it differs while UAC or
+    // the lock screen is shown) before asking for its foreground window.
+    syncThreadDesktop();
+
     const HWND foreground_window = GetForegroundWindow();
     if (!foreground_window) {
       return std::nullopt;
