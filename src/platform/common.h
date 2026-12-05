@@ -1314,7 +1314,7 @@ namespace platf {
    */
   bool set_clipboard_text(const std::string &text);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
   /**
    * @brief Get a counter that changes whenever any application modifies the clipboard.
    * @return Change counter, or no value when the platform cannot report changes.
@@ -1335,7 +1335,7 @@ namespace platf {
    */
   bool set_clipboard_image_png(const std::string &png);
 #else
-  // Clipboard image sync is only implemented on macOS; platform_caps::clipboard_image_sync
+  // Clipboard image sync is only implemented on macOS and Windows; platform_caps::clipboard_image_sync
   // is never advertised elsewhere, so these are unreachable there.
   inline std::optional<std::uint64_t> clipboard_change_count() {
     return std::nullopt;
