@@ -35,7 +35,21 @@ namespace video {
     int current_index;
   };
 
-  /** Enumerate displays compatible with the active encoder. */
+  /**
+   * @brief Publish the display list owned by a capture worker.
+   * @details Capture workers call this after enumerating displays while they hold no display.
+   * @param display_names Capture display names in enumeration order.
+   * @param current_index Index of the display being captured.
+   */
+  void publish_display_list(std::vector<std::string> display_names, int current_index);
+
+  /**
+   * @brief Get the displays available to the active encoder.
+   * @details Returns the list published by the capture worker without enumerating displays,
+   * because enumeration can fail for a display that is being captured. Enumerates only when
+   * no capture worker has published a list yet.
+   * @return Display names and the index of the display being captured.
+   */
   display_list_t get_display_list();
 
   /** Validate and enqueue a live display switch. */
