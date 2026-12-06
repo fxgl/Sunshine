@@ -7,6 +7,8 @@
 
 // standard includes
 #include <algorithm>
+#include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -191,3 +193,39 @@ INSTANTIATE_TEST_SUITE_P(
     std::make_tuple(120, 11988, std::chrono::nanoseconds {8341666})  // 1e9 * 1001 / 120000
   )
 );
+
+/**
+ * @brief Control requests read the capture worker's display list instead of enumerating during capture.
+ */
+TEST(VideoDisplayListTest, ReportsTheCaptureWorkerDisplayList) {
+  auto reset = util::fail_guard([] {
+    video::publish_display_list({}, -1);
+  });
+  video::publish_display_list({R"(\\.\DISPLAY1)", R"(\\.\DISPLAY2)"}, 1);
+
+  const auto displays = video::get_display_list();
+
+  EXPECT_EQ(displays.names, (std::vector<std::string> {R"(\\.\DISPLAY1)", R"(\\.\DISPLAY2)"}));
+  EXPECT_EQ(displays.current_index, 1);
+  EXPECT_EQ(video::find_display_index(displays.names, R"(\\.\DISPLAY2)"), 1);
+}
+
+/**
+ * @brief Live display switches accept only indexes in the capture worker's list and reach the capture thread.
+ */
+TEST(VideoDisplayListTest, SwitchesOnlyToPublishedDisplays) {
+  auto reset = util::fail_guard([] {
+    video::publish_display_list({}, -1);
+  });
+  video::publish_display_list({"Display A", "Display B"}, 0);
+  auto switch_event = mail::man->event<int>(mail::switch_display);
+
+  EXPECT_FALSE(video::switch_display(-1));
+  EXPECT_FALSE(video::switch_display(2));
+  EXPECT_FALSE(switch_event->peek());
+  EXPECT_EQ(video::get_display_list().current_index, 0);
+
+  ASSERT_TRUE(video::switch_display(1));
+  EXPECT_EQ(video::get_display_list().current_index, 1);
+  EXPECT_EQ(switch_event->try_pop(), std::optional<int> {1});
+}

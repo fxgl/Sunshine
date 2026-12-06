@@ -4,9 +4,9 @@
  */
 // standard includes
 #include <array>
-#include <atomic>
 #include <bitset>
 #include <list>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -1417,7 +1417,36 @@ namespace video {
   };
 
   static encoder_t *chosen_encoder;
-  static std::atomic<int> active_display_index {-1};
+
+  namespace {
+    /**
+     * @brief Display list owned by the capture worker, shared with control-stream requests.
+     * @details Enumerating displays while a capture backend holds one can fail for that display
+     * (Windows Desktop Duplication allows a single duplication per output and process), so
+     * requests read this list instead of enumerating during capture.
+     */
+    struct published_display_list_t {
+      std::mutex mutex;  ///< Guards list.
+      display_list_t list {{}, -1};  ///< Latest list and current display index.
+    };
+
+    /**
+     * @brief Access the display list published by capture workers.
+     *
+     * @return Shared published display list.
+     */
+    published_display_list_t &published_display_list() {
+      static published_display_list_t published;
+      return published;
+    }
+  }  // namespace
+
+  void publish_display_list(std::vector<std::string> display_names, int current_index) {
+    auto &published = published_display_list();
+    std::lock_guard lock {published.mutex};
+    published.list = {std::move(display_names), current_index};
+  }
+
   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
   int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
   bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
@@ -1500,25 +1529,33 @@ namespace video {
   }
 
   display_list_t get_display_list() {
+    {
+      auto &published = published_display_list();
+      std::lock_guard lock {published.mutex};
+      if (!published.list.names.empty()) {
+        return published.list;
+      }
+    }
+
     if (!chosen_encoder || !chosen_encoder->platform_formats) {
       return {{}, -1};
     }
 
-    auto names = platf::display_names(chosen_encoder->platform_formats->dev_type);
-    auto current = active_display_index.load(std::memory_order_relaxed);
-    if (current < 0 || current >= static_cast<int>(names.size())) {
-      refresh_displays(chosen_encoder->platform_formats->dev_type, names, current);
-    }
-    return {std::move(names), current};
+    display_list_t displays {{}, -1};
+    refresh_displays(chosen_encoder->platform_formats->dev_type, displays.names, displays.current_index);
+    return displays;
   }
 
   bool switch_display(int display_index) {
-    const auto displays = get_display_list();
-    if (display_index < 0 || display_index >= static_cast<int>(displays.names.size())) {
-      return false;
+    {
+      auto &published = published_display_list();
+      std::lock_guard lock {published.mutex};
+      if (display_index < 0 || display_index >= static_cast<int>(published.list.names.size())) {
+        return false;
+      }
+      published.list.current_index = display_index;
     }
 
-    active_display_index.store(display_index, std::memory_order_relaxed);
     mail::man->event<int>(mail::switch_display)->raise(display_index);
     return true;
   }
@@ -1587,7 +1624,7 @@ namespace video {
     std::vector<std::string> display_names;
     int display_p = -1;
     refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
-    active_display_index.store(display_p, std::memory_order_relaxed);
+    publish_display_list(display_names, display_p);
     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
     if (!disp) {
       return;
@@ -1782,7 +1819,7 @@ namespace video {
               if (switch_display_event->peek()) {
                 display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
               }
-              active_display_index.store(display_p, std::memory_order_relaxed);
+              publish_display_list(display_names, display_p);
 
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
@@ -2710,7 +2747,7 @@ namespace video {
       if (switch_display_event->peek()) {
         display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
       }
-      active_display_index.store(display_p, std::memory_order_relaxed);
+      publish_display_list(display_names, display_p);
 
       // reset_display() will sleep between retries
       reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], synced_session_ctxs.front()->config);
