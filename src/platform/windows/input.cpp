@@ -1267,20 +1267,39 @@ namespace platf {
   }
 
   /**
-   * @brief Activate a keyboard layout for the foreground application.
+   * @brief Ask the application that owns keyboard focus to switch to a keyboard layout.
+   * @details Sunshine may run as SYSTEM on a different desktop than the one receiving input, for
+   * example while UAC or the lock screen is shown, so the thread first attaches to the input desktop.
+   * Switching Sunshine's own thread layout would not affect the user's application, so failure to
+   * reach a window is reported instead of falling back to ActivateKeyboardLayout().
+   *
    * @param layout Windows keyboard layout handle to activate.
-   * @return True when the request was delivered or activated locally.
+   * @return True when the focused window accepted the layout change request.
    */
   bool activate_keyboard_layout(HKL layout) {
-    if (HWND foreground = GetForegroundWindow()) {
-      DWORD_PTR result = 0;
-      if (SendMessageTimeoutW(foreground, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(layout), SMTO_ABORTIFHUNG, 250, &result) != 0) {
-        return true;
-      }
+    syncThreadDesktop();
+
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) {
+      BOOST_LOG(debug) << "No foreground window to receive the keyboard layout"sv;
+      return false;
     }
 
-    ActivateKeyboardLayout(layout, 0);
-    return GetKeyboardLayout(0) == layout;
+    // The system delivers layout changes to the window with keyboard focus, which can be a child
+    // of the foreground window (for example an edit control or a UWP CoreWindow).
+    HWND target = foreground;
+    GUITHREADINFO thread_info {};
+    thread_info.cbSize = sizeof(thread_info);
+    if (GetGUIThreadInfo(GetWindowThreadProcessId(foreground, nullptr), &thread_info) && thread_info.hwndFocus) {
+      target = thread_info.hwndFocus;
+    }
+
+    DWORD_PTR result = 0;
+    if (SendMessageTimeoutW(target, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(layout), SMTO_ABORTIFHUNG, 250, &result) == 0) {
+      BOOST_LOG(debug) << "Foreground window did not accept the keyboard layout [0x"sv << util::hex(GetLastError()).to_string_view() << ']';
+      return false;
+    }
+    return true;
   }
 
   bool set_keyboard_layout(const keyboard_layout_t &requested) {
@@ -1906,6 +1925,7 @@ namespace platf {
    */
   platform_caps::caps_t get_capabilities() {
     platform_caps::caps_t caps = platform_caps::clipboard_sync |
+                                 platform_caps::clipboard_image_sync |
                                  platform_caps::keyboard_layout_sync |
                                  platform_caps::active_window_display;
 
@@ -1924,62 +1944,5 @@ namespace platf {
     }
 
     return caps;
-  }
-
-  std::optional<std::string> get_clipboard_text() {
-    if (!OpenClipboard(nullptr)) {
-      return std::nullopt;
-    }
-
-    const HANDLE handle = GetClipboardData(CF_UNICODETEXT);
-    if (!handle) {
-      CloseClipboard();
-      return std::nullopt;
-    }
-
-    const auto *wide_text = static_cast<const wchar_t *>(GlobalLock(handle));
-    if (!wide_text) {
-      CloseClipboard();
-      return std::nullopt;
-    }
-
-    std::string text = utf_utils::to_utf8(std::wstring {wide_text});
-    GlobalUnlock(handle);
-    CloseClipboard();
-    return text;
-  }
-
-  bool set_clipboard_text(const std::string &text) {
-    const std::wstring wide_text = utf_utils::from_utf8(text);
-    if (!text.empty() && wide_text.empty()) {
-      return false;
-    }
-
-    const SIZE_T size = (wide_text.size() + 1) * sizeof(wchar_t);
-    HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, size);
-    if (!handle) {
-      return false;
-    }
-
-    auto *buffer = static_cast<wchar_t *>(GlobalLock(handle));
-    if (!buffer) {
-      GlobalFree(handle);
-      return false;
-    }
-    std::copy(wide_text.begin(), wide_text.end(), buffer);
-    buffer[wide_text.size()] = L'\0';
-    GlobalUnlock(handle);
-
-    if (!OpenClipboard(nullptr)) {
-      GlobalFree(handle);
-      return false;
-    }
-
-    const bool succeeded = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, handle);
-    CloseClipboard();
-    if (!succeeded) {
-      GlobalFree(handle);
-    }
-    return succeeded;
   }
 }  // namespace platf
