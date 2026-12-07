@@ -219,12 +219,39 @@ namespace platf::clipboard {
     }
 
     /**
+     * @brief Whether a copy of the color masks sits between a BITMAPV4HEADER or BITMAPV5HEADER and the pixels.
+     * @details Those headers already hold the masks, yet Windows also writes them after the header when it
+     * synthesizes CF_DIBV5 from CF_BITMAP. Applications that write CF_DIBV5 themselves omit the copy, so it is
+     * recognized only when the bytes after the header equal the masks and still leave room for every pixel row.
+     *
+     * @param dib Packed DIB.
+     * @param header Bitmap header at the start of the DIB.
+     * @return True when the pixels follow a copy of the red, green and blue masks.
+     */
+    bool has_repeated_masks(std::span<const std::uint8_t> dib, const BITMAPINFOHEADER &header) {
+      constexpr std::size_t masks_size = 3 * sizeof(DWORD);
+      if (header.biCompression != BI_BITFIELDS || header.biSize < sizeof(BITMAPINFOHEADER) + masks_size || dib.size() < header.biSize + masks_size) {
+        return false;
+      }
+
+      // Divide instead of multiplying stride by rows, which can overflow for forged dimensions.
+      const std::uint64_t stride = (std::uint64_t {static_cast<std::uint32_t>(header.biWidth)} * header.biBitCount + 31) / 32 * 4;
+      const std::uint64_t rows = header.biHeight < 0 ? -std::int64_t {header.biHeight} : header.biHeight;
+      const std::uint64_t available = dib.size() - header.biSize - masks_size;
+      if (rows != 0 && stride > available / rows) {
+        return false;
+      }
+      return std::memcmp(dib.data() + header.biSize, dib.data() + sizeof(BITMAPINFOHEADER), masks_size) == 0;
+    }
+
+    /**
      * @brief Offset of the pixel array inside a packed DIB.
      *
+     * @param dib Packed DIB.
      * @param header Bitmap header at the start of the DIB.
      * @return Bytes before the pixels.
      */
-    std::size_t dib_pixel_offset(const BITMAPINFOHEADER &header) {
+    std::size_t dib_pixel_offset(std::span<const std::uint8_t> dib, const BITMAPINFOHEADER &header) {
       std::size_t offset = header.biSize;
       if (header.biSize == sizeof(BITMAPINFOHEADER)) {
         if (header.biCompression == BI_BITFIELDS) {
@@ -232,6 +259,8 @@ namespace platf::clipboard {
         } else if (header.biCompression == ALPHA_BITFIELDS) {
           offset += 4 * sizeof(DWORD);
         }
+      } else if (has_repeated_masks(dib, header)) {
+        offset += 3 * sizeof(DWORD);
       }
 
       std::size_t colors = header.biClrUsed;
@@ -424,7 +453,7 @@ namespace platf::clipboard {
 
     BITMAPINFOHEADER header {};
     std::memcpy(&header, dib.data(), sizeof(header));
-    const auto pixel_offset = dib_pixel_offset(header);
+    const auto pixel_offset = dib_pixel_offset(dib, header);
     if (header.biSize < sizeof(BITMAPINFOHEADER) || pixel_offset >= dib.size()) {
       return std::nullopt;
     }

@@ -142,6 +142,68 @@ namespace {
     }
     return dib;
   }
+
+  /**
+   * @brief Bottom-up 2x2 BGRX pixels with an unused fourth byte: blue, white, then red, green.
+   */
+  const std::vector<std::uint8_t> BLUE_WHITE_RED_GREEN_BGRX {255, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0};
+
+  /**
+   * @brief BLUE_WHITE_RED_GREEN_BGRX decoded as opaque BGRA.
+   */
+  const std::vector<std::uint8_t> BLUE_WHITE_RED_GREEN_BGRA {255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255};
+
+  /**
+   * @brief Build a 32 bpp BI_BITFIELDS CF_DIBV5 payload without an alpha mask.
+   *
+   * @param width Image width in pixels.
+   * @param pixels Bottom-up rows of BGRX pixels in memory order.
+   * @param repeat_masks Whether to copy the color masks between the header and the pixels, as Windows does
+   * when it synthesizes CF_DIBV5 from CF_BITMAP.
+   * @return Packed DIBV5.
+   */
+  std::vector<std::uint8_t> make_bitfields_dibv5(int width, const std::vector<std::uint8_t> &pixels, bool repeat_masks) {
+    BITMAPV5HEADER header {};
+    header.bV5Size = sizeof(header);
+    header.bV5Width = width;
+    header.bV5Height = static_cast<LONG>(pixels.size() / 4 / width);
+    header.bV5Planes = 1;
+    header.bV5BitCount = 32;
+    header.bV5Compression = BI_BITFIELDS;
+    header.bV5SizeImage = static_cast<DWORD>(pixels.size());
+    header.bV5RedMask = 0x00FF0000;
+    header.bV5GreenMask = 0x0000FF00;
+    header.bV5BlueMask = 0x000000FF;
+    header.bV5CSType = 0x73524742;  // LCS_sRGB; the SDK macro is a multi-character literal that -Werror rejects.
+    header.bV5Intent = LCS_GM_IMAGES;
+
+    std::vector<std::uint8_t> dib(sizeof(header));
+    std::memcpy(dib.data(), &header, sizeof(header));
+    if (repeat_masks) {
+      const auto *masks = reinterpret_cast<const std::uint8_t *>(&header.bV5RedMask);
+      dib.insert(dib.end(), masks, masks + 3 * sizeof(DWORD));
+    }
+    dib.insert(dib.end(), pixels.begin(), pixels.end());
+    return dib;
+  }
+
+  /**
+   * @brief Convert a DIB to PNG and decode the PNG again.
+   *
+   * @param dib Packed DIB.
+   * @return Bottom-up BGRA pixels of the PNG, or an empty vector when either conversion fails.
+   */
+  std::vector<std::uint8_t> dib_round_trip_pixels(const std::vector<std::uint8_t> &dib) {
+    const auto png = platf::clipboard::dib_to_png(dib, 1024 * 1024);
+    if (!png) {
+      return {};
+    }
+    const auto round_trip = platf::clipboard::png_to_dibv5(*png, platf::clipboard::MAX_DIB_SIZE);
+    if (!round_trip) {
+      return {};
+    }
+    return dib_pixels(*round_trip);
+  }
 }  // namespace
 
 TEST(WindowsClipboardPngTest, TrimsBytesAfterIend) {
@@ -249,6 +311,28 @@ TEST(WindowsClipboardDibTest, RejectsPngLargerThanLimit) {
   const auto dib = make_rgb_dib(1, {{{{1, 2, 3}}}});
 
   EXPECT_FALSE(platf::clipboard::dib_to_png(dib, 8));
+}
+
+TEST(WindowsClipboardDibTest, SkipsColorMasksRepeatedAfterV5Header) {
+  const auto dib = make_bitfields_dibv5(2, BLUE_WHITE_RED_GREEN_BGRX, true);
+
+  EXPECT_EQ(dib_round_trip_pixels(dib), BLUE_WHITE_RED_GREEN_BGRA);
+}
+
+TEST(WindowsClipboardDibTest, ReadsV5PixelsThatMatchTheColorMasks) {
+  // Red, green and blue pixels have the same bytes as the masks, but leave no room for a mask copy.
+  const std::vector<std::uint8_t> pixels {0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0};
+  const std::vector<std::uint8_t> expected {0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255};
+
+  EXPECT_EQ(dib_round_trip_pixels(make_bitfields_dibv5(2, pixels, false)), expected);
+}
+
+TEST(WindowsClipboardDibTest, IgnoresUnusedBytesAfterV5Pixels) {
+  // Clipboard memory blocks can be larger than the bitmap an application wrote into them.
+  auto dib = make_bitfields_dibv5(2, BLUE_WHITE_RED_GREEN_BGRX, false);
+  dib.resize(dib.size() + 3 * sizeof(DWORD));
+
+  EXPECT_EQ(dib_round_trip_pixels(dib), BLUE_WHITE_RED_GREEN_BGRA);
 }
 
 /**
